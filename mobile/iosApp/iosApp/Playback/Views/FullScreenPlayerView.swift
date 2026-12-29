@@ -543,10 +543,11 @@ struct FullScreenPlayerView: View {
             }
 
             HStack(spacing: 0) {
-                if !compact {
-                    favoriteButton(context)
-                        .transition(.opacity)
-                }
+                // Always visible: hiding the star in the compact (lyrics /
+                // queue panel) layout made it vanish exactly when the user
+                // opens those panels.
+                favoriteButton(context)
+                    .transition(.opacity)
                 overflowMenu(context, alignment: compact ? .center : .leading)
             }
         }

@@ -806,10 +806,10 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         let embeddedLyrics = metadataText("lyrics")
 
         // No embedded cover (or no artist): look the recording up on the
-        // iTunes catalog for artwork and better names. Best effort only;
+        // Deezer catalog for artwork and better names. Best effort only;
         // offline imports keep the filename metadata.
-        if artworkData == nil || resolvedArtist == "Unknown artist",
-           let match = await Self.itunesMatch(title: resolvedTitle, artist: resolvedArtist) {
+        if artworkData == nil || resolvedArtist == "Unknown artist" || embeddedLyrics == nil,
+           let match = await Self.catalogMatch(title: resolvedTitle, artist: resolvedArtist) {
             if resolvedArtist == "Unknown artist", let name = match.artist { resolvedArtist = name }
             if embeddedTitle == nil, let name = match.title { resolvedTitle = name }
             if album == nil, let name = match.album { resolvedAlbum = name }
@@ -818,6 +818,12 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                let (data, _) = try? await URLSession.shared.data(from: artworkURL), !data.isEmpty {
                 artworkData = data
             }
+        }
+        // No embedded lyrics: fetch once at import time so the player has
+        // them stored (the plugin lookup can still refine later).
+        var fetchedLyrics: String?
+        if embeddedLyrics == nil {
+            fetchedLyrics = await Self.lrclibLyrics(title: resolvedTitle, artist: resolvedArtist, duration: duration)
         }
         let artistName = resolvedArtist
         let albumName = resolvedAlbum
@@ -885,18 +891,19 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                     .text(planID), .text("artwork:\(artworkKey)"), .text("artwork"), .text(artworkKey),
                     .integer(Int64(artworkData.count)), .text("\(Self.assetsDirectory)/\(artworkKey)"))
             }
-            if let embeddedLyrics,
-               !embeddedLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let format = embeddedLyrics.contains("[") ? "LRC" : "PLAIN_TEXT"
+            if let lyricText = embeddedLyrics ?? fetchedLyrics,
+               !lyricText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let format = lyricText.contains("[") ? "LRC" : "PLAIN_TEXT"
+                let source = embeddedLyrics != nil ? "Embedded" : "LRCLIB"
                 try database.execute(
                     "INSERT OR IGNORE INTO provider_lyrics(trackId, content, source, format, credit) VALUES(?, ?, ?, ?, ?)",
-                    .text(trackID), .text(embeddedLyrics), .text("Embedded"), .text(format), .text(""))
+                    .text(trackID), .text(lyricText), .text(source), .text(format), .text(""))
             }
         }
         return trackID
     }
 
-    private struct ITunesMatch {
+    private struct CatalogMatch {
         var title: String?
         var artist: String?
         var album: String?
@@ -904,25 +911,26 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         var artworkURL: URL?
     }
 
-    /// Best-effort catalog match for artwork/names when the file carries
-    /// none. A known artist must match the result's artist or track, so an
-    /// obscure file does not inherit a stranger's cover.
-    private static func itunesMatch(title: String, artist: String) async -> ITunesMatch? {
-        var components = URLComponents(string: "https://itunes.apple.com/search")
-        let term = "\(artist) \(title)".trimmingCharacters(in: .whitespaces)
+    /// Best-effort Deezer catalog match for artwork/names when the file
+    /// carries none (the iTunes Search API returns no results now). A known
+    /// artist must match the result's artist or track, so an obscure file
+    /// does not inherit a stranger's cover.
+    private static func catalogMatch(title: String, artist: String) async -> CatalogMatch? {
+        var components = URLComponents(string: "https://api.deezer.com/search")
+        let term = (artist == "Unknown artist" ? title : "\(artist) \(title)")
+            .trimmingCharacters(in: .whitespaces)
         components?.queryItems = [
-            URLQueryItem(name: "term", value: term),
-            URLQueryItem(name: "media", value: "music"),
-            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "q", value: term),
             URLQueryItem(name: "limit", value: "1"),
         ]
         guard let url = components?.url,
               let (data, response) = try? await URLSession.shared.data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = (object["results"] as? [Any])?.first as? [String: Any] else { return nil }
-        let resultTitle = result["trackName"] as? String
-        let resultArtist = result["artistName"] as? String
+              let result = (object["data"] as? [Any])?.first as? [String: Any] else { return nil }
+        let resultTitle = result["title"] as? String
+        let resultArtist = (result["artist"] as? [String: Any])?["name"] as? String
+        let album = result["album"] as? [String: Any]
         func normalized(_ value: String?) -> String {
             (value ?? "").lowercased()
                 .components(separatedBy: CharacterSet.alphanumerics.inverted)
@@ -933,15 +941,60 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
            normalized(resultArtist) != normalized(artist), normalized(resultTitle) != normalized(title) {
             return nil
         }
-        var match = ITunesMatch(title: resultTitle, artist: resultArtist,
-                                album: result["collectionName"] as? String)
-        if let millis = result["trackTimeMillis"] as? NSNumber {
-            match.durationSeconds = Int(millis.doubleValue / 1000)
+        var match = CatalogMatch(title: resultTitle, artist: resultArtist,
+                                 album: album?["title"] as? String)
+        if let seconds = result["duration"] as? NSNumber {
+            match.durationSeconds = Int(seconds.intValue)
         }
-        if let artwork = result["artworkUrl100"] as? String {
-            match.artworkURL = URL(string: artwork.replacingOccurrences(of: "100x100bb", with: "600x600bb"))
+        if let artwork = album?["cover_big"] as? String {
+            match.artworkURL = URL(string: artwork)
         }
         return match
+    }
+
+    /// LRCLIB lyric for a recording, synced preferred. Exact lookup first,
+    /// then a search pass constrained by duration when one is known.
+    private static func lrclibLyrics(title: String, artist: String, duration: Int) async -> String? {
+        func fetch(_ url: URL) async -> Any? {
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.setValue("Airmedy local import/1.0", forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+            return object
+        }
+        func lyricText(_ object: [String: Any]) -> String? {
+            for key in ["syncedLyrics", "plainLyrics"] {
+                if let text = object[key] as? String,
+                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
+            }
+            return nil
+        }
+        var exact = URLComponents(string: "https://lrclib.net/api/get")
+        exact?.queryItems = [
+            URLQueryItem(name: "artist_name", value: artist),
+            URLQueryItem(name: "track_name", value: title),
+            URLQueryItem(name: "duration", value: String(duration)),
+        ]
+        if let url = exact?.url, let object = await fetch(url) as? [String: Any], let text = lyricText(object) {
+            return text
+        }
+        var search = URLComponents(string: "https://lrclib.net/api/search")
+        search?.queryItems = [
+            URLQueryItem(name: "artist_name", value: artist),
+            URLQueryItem(name: "track_name", value: title),
+        ]
+        guard let url = search?.url,
+              let results = await fetch(url) as? [[String: Any]] else { return nil }
+        let candidates = results.compactMap { entry -> (String, Int)? in
+            guard let text = lyricText(entry) else { return nil }
+            let entryDuration = (entry["duration"] as? NSNumber)?.intValue ?? 0
+            return (text, entryDuration)
+        }
+        if duration > 0 {
+            if let close = candidates.first(where: { abs($0.1 - duration) <= 3 }) { return close.0 }
+        }
+        return candidates.first?.0
     }
 
     private static func sha256Hex(data: Data) -> String {
