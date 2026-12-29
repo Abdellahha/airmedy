@@ -30,7 +30,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
