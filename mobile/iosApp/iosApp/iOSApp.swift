@@ -55,7 +55,13 @@ struct iOSApp: App {
     }
 
     /// An `airmedy://pair/v2` link copied from the desktop opens Sync Settings and pairs.
+    /// An audio file opened from another app (Files, Telegram, Mail) lands in
+    /// Documents/Inbox; import it into the local library right away.
     private func open(_ url: URL) {
+        if url.isFileURL {
+            Task { await dependencies.syncModel.importLocalAudio(at: url) }
+            return
+        }
         if LastFmClient.isCallback(url) {
             Task { await dependencies.lastFm.completeAuthorization(url) }
             return

@@ -174,6 +174,27 @@ final class SyncModel {
         try await store?.recentlyAddedTracks() ?? []
     }
 
+    /// Copies an audio file picked in Files or opened from another app
+    /// (Telegram, Mail) into the local library and refreshes the lists.
+    /// Local imports live in the active sync plan, so a later desktop sync
+    /// replaces them like any other non-synced library state.
+    func importLocalAudio(at url: URL) async -> Bool {
+        guard let store else { return false }
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try store.importLocalAudio(from: url)
+            }.value
+            if url.path.contains("/Documents/Inbox/") {
+                try? FileManager.default.removeItem(at: url)
+            }
+            libraryRevision += 1
+            return true
+        } catch {
+            Log.sync.error("Unable to import local audio: \(String(describing: error))")
+            return false
+        }
+    }
+
     func libraryInsight(_ period: InsightPeriod, now: Date) async throws -> LibraryInsight {
         try await store?.libraryInsight(period, now: now) ?? LibraryInsight()
     }

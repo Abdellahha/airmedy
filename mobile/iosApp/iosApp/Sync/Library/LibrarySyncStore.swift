@@ -1,3 +1,5 @@
+import AVFoundation
+import CryptoKit
 import Foundation
 import SharedLogic
 
@@ -747,6 +749,114 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     func availableBytes() -> Int64 {
         let values = try? filesDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         return values?.volumeAvailableCapacityForImportantUsage ?? 0
+    }
+
+    // MARK: Local imports
+
+    /// Copies an audio file from Files or another app into the asset store
+    /// (the same sha256-named files sync downloads) and registers it as a
+    /// track of the active plan, creating a local plan when the device has
+    /// never synced. Embedded title/artist/album/artwork are read when the
+    /// file carries them. Re-importing the same bytes is a no-op replace.
+    func importLocalAudio(from source: URL) throws -> String {
+        let accessing = source.startAccessingSecurityScopedResource()
+        defer { if accessing { source.stopAccessingSecurityScopedResource() } }
+
+        let sha256 = try Self.sha256Hex(fileAt: source)
+        let size = Int64((try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let assetsDirectory = filesDirectory.appendingPathComponent(Self.assetsDirectory, isDirectory: true)
+        try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
+        let relativePath = "\(Self.assetsDirectory)/\(sha256)"
+        let destination = filesDirectory.appendingPathComponent(relativePath)
+        if !FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.copyItem(at: source, to: destination)
+        }
+
+        let asset = AVURLAsset(url: source)
+        func metadataText(_ key: AVMetadataItem.Key) -> String? {
+            asset.metadata.first { $0.commonKey == key }?.stringValue
+        }
+        let fileTitle = source.deletingPathExtension().lastPathComponent
+        let title = metadataText(.title) ?? (fileTitle.isEmpty ? "Unknown song" : fileTitle)
+        let artist = metadataText(.artist) ?? "Unknown artist"
+        let album = metadataText(.albumName) ?? "Imported"
+        let seconds = asset.duration.seconds
+        let duration = seconds.isFinite && seconds > 0 ? Int(seconds.rounded()) : 0
+        let artworkData = asset.metadata.first { $0.commonKey == .artwork }?.dataValue
+        let artworkKey = artworkData.map { Self.sha256Hex(data: $0) }
+        if let artworkData, let artworkKey {
+            let artworkDestination = assetsDirectory.appendingPathComponent(artworkKey)
+            if !FileManager.default.fileExists(atPath: artworkDestination.path) {
+                try artworkData.write(to: artworkDestination, options: .atomic)
+            }
+        }
+
+        let trackID = "local-\(sha256)"
+        let createdAt = ISO8601DateFormatter().string(from: Date())
+        var trackDocument: [String: Any] = [
+            "id": trackID,
+            "title": title,
+            "artists": [["id": "local-artist", "name": artist]],
+            "album": ["id": "local-album", "title": album],
+            "duration": duration,
+            "created_at": createdAt,
+            "play_count": 0,
+            "disc_number": 0,
+            "track_number": 0,
+        ]
+        if let artworkKey { trackDocument["artwork_key"] = artworkKey }
+        let rawJSON = String(data: try JSONSerialization.data(withJSONObject: trackDocument, options: [.sortedKeys]),
+                             encoding: .utf8) ?? "{}"
+
+        try database.transaction {
+            let planID: String
+            if let active = try database.query("SELECT planId FROM sync_plans WHERE active = 1 LIMIT 1")
+                .first?["planId"]?.string {
+                planID = active
+            } else {
+                planID = "local-imports"
+                try database.execute(
+                    "INSERT OR IGNORE INTO sync_plans(planId, desktopId, manifestJson, state, active) VALUES(?, ?, ?, 'active', 1)",
+                    .text(planID), .text("local"), .text("{}"))
+            }
+            let syncOrder = (try database.query(
+                "SELECT COALESCE(MAX(syncOrder), -1) AS nextOrder FROM sync_tracks WHERE planId = ?", .text(planID))
+                .first?["nextOrder"]?.int ?? -1) + 1
+            try database.execute("""
+                INSERT OR REPLACE INTO sync_tracks(planId, trackId, title, artists, album, albumId, artworkKey, playCount,
+                    createdAt, discNumber, trackNumber, syncOrder, rawJson)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                .text(planID), .text(trackID), .text(title), .text(artist), .text(album), .text("local-album"),
+                SQLiteValue(artworkKey), .integer(0), .text(createdAt), .integer(0), .integer(0),
+                .integer(Int64(syncOrder)), .text(rawJSON))
+            try database.execute(
+                "INSERT OR REPLACE INTO sync_assets(planId, assetId, kind, sha256, size, relativePath) VALUES(?, ?, ?, ?, ?, ?)",
+                .text(planID), .text("audio:\(trackID)"), .text("audio"), .text(sha256), .integer(size), .text(relativePath))
+            if let artworkData, let artworkKey {
+                try database.execute(
+                    "INSERT OR REPLACE INTO sync_assets(planId, assetId, kind, sha256, size, relativePath) VALUES(?, ?, ?, ?, ?, ?)",
+                    .text(planID), .text("artwork:\(artworkKey)"), .text("artwork"), .text(artworkKey),
+                    .integer(Int64(artworkData.count)), .text("\(Self.assetsDirectory)/\(artworkKey)"))
+            }
+        }
+        return trackID
+    }
+
+    private static func sha256Hex(data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func sha256Hex(fileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 1 << 20) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: Private

@@ -1,10 +1,12 @@
 import OSLog
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct LibraryView: View {
     @Environment(\.airmedyColors) private var colors
     @Environment(SyncModel.self) private var syncModel: SyncModel?
+    @State private var isImporting = false
     @State private var favoriteTrackIDs: Set<String> = []
     @State private var trackMenu = LibraryTrackMenuState()
     @State private var recentTracks: [LibraryDetailTrack] = []
@@ -12,6 +14,7 @@ struct LibraryView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
+                importButton
                 ForEach(LibraryRoute.allCases) { route in
                     routeLink(route)
                 }
@@ -56,6 +59,14 @@ struct LibraryView: View {
                 Log.sync.error("Unable to load Favorites: \(String(describing: error))")
             }
         }
+        .fileImporter(isPresented: $isImporting,
+                      allowedContentTypes: [.audio, .mp3, .mpeg4Audio],
+                      allowsMultipleSelection: true) { result in
+            guard case let .success(urls) = result, let syncModel else { return }
+            Task {
+                for url in urls { _ = await syncModel.importLocalAudio(at: url) }
+            }
+        }
         .accessibilityIdentifier("screen.library")
         .task(id: syncModel?.libraryRevision) {
             guard let syncModel else { return }
@@ -67,6 +78,32 @@ struct LibraryView: View {
                 Log.sync.error("Unable to load recently added tracks: \(String(describing: error))")
             }
         }
+    }
+
+    /// Copies audio picked in the Files app into the local library.
+    private var importButton: some View {
+        Button {
+            isImporting = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "square.and.arrow.down")
+                    .foregroundStyle(colors.primary)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                Text("Import from Files")
+                    .foregroundStyle(colors.textMain)
+                Spacer(minLength: 0)
+                Image(systemName: "folder.badge.plus")
+                    .foregroundStyle(colors.textMuted)
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 12)
+            .frame(minHeight: 50)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .bottom) { Divider().padding(.leading, 36) }
+        .accessibilityIdentifier("library.importFromFiles")
     }
 
     private func routeLink(_ route: LibraryRoute) -> some View {
