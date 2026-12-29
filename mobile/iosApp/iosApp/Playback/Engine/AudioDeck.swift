@@ -507,15 +507,12 @@ nonisolated final class AudioDeck: @unchecked Sendable {
 }
 
 nonisolated extension AVAudioEngine {
-    /// Uses the throwing connection API where available (iOS 27+) and the
-    /// legacy connection API on earlier systems.
+    /// Uses the legacy connection API, which works on every supported
+    /// system. (Fork build: the throwing iOS 27-only connectNode API is
+    /// unavailable when compiling against the iOS 26 SDK.)
     func connectChecked(_ source: AVAudioNode, to destination: AVAudioNode,
                         fromBus: AVAudioNodeBus = 0, toBus: AVAudioNodeBus = 0,
                         format: AVAudioFormat?) throws {
-        if #available(iOS 27.0, *) {
-            try connectNode(source, to: destination, fromBus: fromBus, toBus: toBus, format: format)
-        } else {
-            connect(source, to: destination, fromBus: fromBus, toBus: toBus, format: format)
-        }
+        connect(source, to: destination, fromBus: fromBus, toBus: toBus, format: format)
     }
 }

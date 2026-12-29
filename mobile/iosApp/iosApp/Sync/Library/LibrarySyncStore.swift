@@ -773,7 +773,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         }
 
         let asset = AVURLAsset(url: source)
-        func metadataText(_ key: AVMetadataItem.Key) -> String? {
+        func metadataText(_ key: AVMetadataKey) -> String? {
             asset.metadata.first { $0.commonKey == key }?.stringValue
         }
         let fileTitle = source.deletingPathExtension().lastPathComponent
