@@ -758,7 +758,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     /// track of the active plan, creating a local plan when the device has
     /// never synced. Embedded title/artist/album/artwork are read when the
     /// file carries them. Re-importing the same bytes is a no-op replace.
-    func importLocalAudio(from source: URL) throws -> String {
+    func importLocalAudio(from source: URL, albumHint: String? = nil) async throws -> String {
         let accessing = source.startAccessingSecurityScopedResource()
         defer { if accessing { source.stopAccessingSecurityScopedResource() } }
 
@@ -773,19 +773,53 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         }
 
         let asset = AVURLAsset(url: source)
-        // Common-key names as raw strings ("title", "artist", ...): the
-        // AVMetadataKey constants differ between SDK generations.
+        // Load metadata asynchronously: the synchronous property can come
+        // back empty for files that have not been loaded yet. Common-key
+        // names are raw strings ("title", "artist", ...): the AVMetadataKey
+        // constants differ between SDK generations.
+        let items = (try? await asset.load(.metadata)) ?? []
         func metadataText(_ name: String) -> String? {
-            asset.metadata.first { $0.keySpace == .common && ($0.key as? String) == name }?.stringValue
+            items.first { $0.keySpace == .common && ($0.key as? String) == name }?.stringValue
         }
+        var loadedDuration = 0.0
+        if let time = try? await asset.load(.duration) { loadedDuration = time.seconds }
+
         let fileTitle = source.deletingPathExtension().lastPathComponent
-        let title = metadataText("title") ?? (fileTitle.isEmpty ? "Unknown song" : fileTitle)
-        let artist = metadataText("artist") ?? "Unknown artist"
-        let album = metadataText("albumName") ?? "Imported"
-        let seconds = asset.duration.seconds
-        let duration = seconds.isFinite && seconds > 0 ? Int(seconds.rounded()) : 0
-        let artworkData = asset.metadata
+        var title = metadataText("title")
+        var artist = metadataText("artist")
+        var album = metadataText("albumName") ?? albumHint
+        // Telegram/Files exports are commonly named "Artist - Title.ext".
+        if artist == nil, let separator = fileTitle.range(of: " - ") {
+            artist = String(fileTitle[..<separator.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if title == nil {
+                title = String(fileTitle[separator.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        let embeddedTitle = title
+        title = title ?? (fileTitle.isEmpty ? "Unknown song" : fileTitle)
+        var resolvedArtist = artist ?? "Unknown artist"
+        var resolvedAlbum = album ?? "Imported"
+        var duration = loadedDuration.isFinite && loadedDuration > 0 ? Int(loadedDuration.rounded()) : 0
+        var artworkData = items
             .first { $0.keySpace == .common && ($0.key as? String) == "artwork" }?.dataValue
+        let embeddedLyrics = metadataText("lyrics")
+
+        // No embedded cover (or no artist): look the recording up on the
+        // iTunes catalog for artwork and better names. Best effort only;
+        // offline imports keep the filename metadata.
+        if artworkData == nil || resolvedArtist == "Unknown artist",
+           let match = await Self.itunesMatch(title: title, artist: resolvedArtist) {
+            if resolvedArtist == "Unknown artist", let name = match.artist { resolvedArtist = name }
+            if embeddedTitle == nil, let name = match.title { title = name }
+            if album == nil, let name = match.album { resolvedAlbum = name }
+            if duration == 0 { duration = match.durationSeconds }
+            if artworkData == nil, let artworkURL = match.artworkURL,
+               let (data, _) = try? await URLSession.shared.data(from: artworkURL), !data.isEmpty {
+                artworkData = data
+            }
+        }
+        let artistName = resolvedArtist
+        let albumName = resolvedAlbum
         let artworkKey = artworkData.map { Self.sha256Hex(data: $0) }
         if let artworkData, let artworkKey {
             let artworkDestination = assetsDirectory.appendingPathComponent(artworkKey)
@@ -796,11 +830,19 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
 
         let trackID = "local-\(sha256)"
         let createdAt = ISO8601DateFormatter().string(from: Date())
+        func slug(_ value: String) -> String {
+            let parts = value.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            return parts.isEmpty ? "unknown" : parts.joined(separator: "-")
+        }
+        let artistID = "local-artist-\(slug(artistName))"
+        let albumID = "local-album-\(slug(albumName))"
         var trackDocument: [String: Any] = [
             "id": trackID,
             "title": title,
-            "artists": [["id": "local-artist", "name": artist]],
-            "album": ["id": "local-album", "title": album],
+            "artists": [["id": artistID, "name": artistName]],
+            "album": ["id": albumID, "title": albumName],
             "duration": duration,
             "created_at": createdAt,
             "play_count": 0,
@@ -830,7 +872,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                     createdAt, discNumber, trackNumber, syncOrder, rawJson)
                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                .text(planID), .text(trackID), .text(title), .text(artist), .text(album), .text("local-album"),
+                .text(planID), .text(trackID), .text(title), .text(artistName), .text(albumName), .text(albumID),
                 SQLiteValue(artworkKey), .integer(0), .text(createdAt), .integer(0), .integer(0),
                 .integer(Int64(syncOrder)), .text(rawJSON))
             try database.execute(
@@ -842,8 +884,63 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                     .text(planID), .text("artwork:\(artworkKey)"), .text("artwork"), .text(artworkKey),
                     .integer(Int64(artworkData.count)), .text("\(Self.assetsDirectory)/\(artworkKey)"))
             }
+            if let embeddedLyrics,
+               !embeddedLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let format = embeddedLyrics.contains("[") ? "LRC" : "PLAIN_TEXT"
+                try database.execute(
+                    "INSERT OR IGNORE INTO provider_lyrics(trackId, content, source, format, credit) VALUES(?, ?, ?, ?, ?)",
+                    .text(trackID), .text(embeddedLyrics), .text("Embedded"), .text(format), .text(""))
+            }
         }
         return trackID
+    }
+
+    private struct ITunesMatch {
+        var title: String?
+        var artist: String?
+        var album: String?
+        var durationSeconds: Int = 0
+        var artworkURL: URL?
+    }
+
+    /// Best-effort catalog match for artwork/names when the file carries
+    /// none. A known artist must match the result's artist or track, so an
+    /// obscure file does not inherit a stranger's cover.
+    private static func itunesMatch(title: String, artist: String) async -> ITunesMatch? {
+        var components = URLComponents(string: "https://itunes.apple.com/search")
+        let term = "\(artist) \(title)".trimmingCharacters(in: .whitespaces)
+        components?.queryItems = [
+            URLQueryItem(name: "term", value: term),
+            URLQueryItem(name: "media", value: "music"),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        guard let url = components?.url,
+              let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = (object["results"] as? [Any])?.first as? [String: Any] else { return nil }
+        let resultTitle = result["trackName"] as? String
+        let resultArtist = result["artistName"] as? String
+        func normalized(_ value: String?) -> String {
+            (value ?? "").lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+        }
+        if artist != "Unknown artist",
+           normalized(resultArtist) != normalized(artist), normalized(resultTitle) != normalized(title) {
+            return nil
+        }
+        var match = ITunesMatch(title: resultTitle, artist: resultArtist,
+                                album: result["collectionName"] as? String)
+        if let millis = result["trackTimeMillis"] as? NSNumber {
+            match.durationSeconds = Int(millis.doubleValue / 1000)
+        }
+        if let artwork = result["artworkUrl100"] as? String {
+            match.artworkURL = URL(string: artwork.replacingOccurrences(of: "100x100bb", with: "600x600bb"))
+        }
+        return match
     }
 
     private static func sha256Hex(data: Data) -> String {

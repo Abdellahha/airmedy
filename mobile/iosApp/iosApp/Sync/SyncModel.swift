@@ -178,11 +178,11 @@ final class SyncModel {
     /// (Telegram, Mail) into the local library and refreshes the lists.
     /// Local imports live in the active sync plan, so a later desktop sync
     /// replaces them like any other non-synced library state.
-    func importLocalAudio(at url: URL) async -> Bool {
+    func importLocalAudio(at url: URL, albumHint: String? = nil) async -> Bool {
         guard let store else { return false }
         do {
             _ = try await Task.detached(priority: .userInitiated) {
-                try store.importLocalAudio(from: url)
+                try await store.importLocalAudio(from: url, albumHint: albumHint)
             }.value
             if url.path.contains("/Documents/Inbox/") {
                 try? FileManager.default.removeItem(at: url)

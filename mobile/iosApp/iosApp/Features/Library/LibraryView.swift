@@ -63,8 +63,12 @@ struct LibraryView: View {
                       allowedContentTypes: [.audio, .mp3, .mpeg4Audio],
                       allowsMultipleSelection: true) { result in
             guard case let .success(urls) = result, let syncModel else { return }
+            // A multi-file pick is one folder: use its name as the album so
+            // the batch groups together instead of landing in "Imported".
+            let albumHint = urls.count > 1
+                ? urls[0].deletingLastPathComponent().lastPathComponent : nil
             Task {
-                for url in urls { _ = await syncModel.importLocalAudio(at: url) }
+                for url in urls { _ = await syncModel.importLocalAudio(at: url, albumHint: albumHint) }
             }
         }
         .accessibilityIdentifier("screen.library")
