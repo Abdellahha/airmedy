@@ -773,21 +773,24 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         }
 
         let asset = AVURLAsset(url: source)
-        func metadataText(_ key: AVMetadataKey) -> String? {
-            asset.metadata.first { $0.commonKey == key }?.stringValue
+        // Common-key names as raw strings ("title", "artist", ...): the
+        // AVMetadataKey constants differ between SDK generations.
+        func metadataText(_ name: String) -> String? {
+            asset.metadata.first { $0.keySpace == .common && ($0.key as? String) == name }?.stringValue
         }
         let fileTitle = source.deletingPathExtension().lastPathComponent
-        let title = metadataText(.title) ?? (fileTitle.isEmpty ? "Unknown song" : fileTitle)
-        let artist = metadataText(.artist) ?? "Unknown artist"
-        let album = metadataText(.albumName) ?? "Imported"
+        let title = metadataText("title") ?? (fileTitle.isEmpty ? "Unknown song" : fileTitle)
+        let artist = metadataText("artist") ?? "Unknown artist"
+        let album = metadataText("albumName") ?? "Imported"
         let seconds = asset.duration.seconds
         let duration = seconds.isFinite && seconds > 0 ? Int(seconds.rounded()) : 0
-        let artworkData = asset.metadata.first { $0.commonKey == .artwork }?.dataValue
+        let artworkData = asset.metadata
+            .first { $0.keySpace == .common && ($0.key as? String) == "artwork" }?.dataValue
         let artworkKey = artworkData.map { Self.sha256Hex(data: $0) }
         if let artworkData, let artworkKey {
             let artworkDestination = assetsDirectory.appendingPathComponent(artworkKey)
             if !FileManager.default.fileExists(atPath: artworkDestination.path) {
-                try artworkData.write(to: artworkDestination, options: .atomic)
+                try artworkData.write(to: artworkDestination)
             }
         }
 
