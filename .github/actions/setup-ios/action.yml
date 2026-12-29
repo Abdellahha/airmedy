@@ -17,8 +17,15 @@ runs:
     - name: Select newest Xcode
       shell: bash
       run: |
-        xcode="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)"
-        [[ -n "$xcode" ]] || { echo "::error::No Xcode 26/27 found"; ls -d /Applications/Xcode*.app; exit 1; }
+        xcode=""
+        for d in /Applications/Xcode_27*.app /Applications/Xcode_26*.app; do
+          [[ -d "$d" ]] && xcode="$d"
+        done
+        if [[ -z "$xcode" ]]; then
+          devdir="$(xcode-select -p 2>/dev/null || true)"
+          [[ -n "$devdir" ]] && xcode="$(dirname "$(dirname "$devdir")")"
+        fi
+        [[ -n "$xcode" ]] || { echo "::error::No Xcode found"; ls -d /Applications/Xcode*.app || true; exit 1; }
         echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
         echo "Using $xcode"
 
