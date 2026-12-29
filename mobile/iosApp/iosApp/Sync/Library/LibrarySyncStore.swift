@@ -797,6 +797,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         }
         let embeddedTitle = title
         title = title ?? (fileTitle.isEmpty ? "Unknown song" : fileTitle)
+        var resolvedTitle = title ?? "Unknown song"
         var resolvedArtist = artist ?? "Unknown artist"
         var resolvedAlbum = album ?? "Imported"
         var duration = loadedDuration.isFinite && loadedDuration > 0 ? Int(loadedDuration.rounded()) : 0
@@ -808,9 +809,9 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         // iTunes catalog for artwork and better names. Best effort only;
         // offline imports keep the filename metadata.
         if artworkData == nil || resolvedArtist == "Unknown artist",
-           let match = await Self.itunesMatch(title: title, artist: resolvedArtist) {
+           let match = await Self.itunesMatch(title: resolvedTitle, artist: resolvedArtist) {
             if resolvedArtist == "Unknown artist", let name = match.artist { resolvedArtist = name }
-            if embeddedTitle == nil, let name = match.title { title = name }
+            if embeddedTitle == nil, let name = match.title { resolvedTitle = name }
             if album == nil, let name = match.album { resolvedAlbum = name }
             if duration == 0 { duration = match.durationSeconds }
             if artworkData == nil, let artworkURL = match.artworkURL,
@@ -840,7 +841,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         let albumID = "local-album-\(slug(albumName))"
         var trackDocument: [String: Any] = [
             "id": trackID,
-            "title": title,
+            "title": resolvedTitle,
             "artists": [["id": artistID, "name": artistName]],
             "album": ["id": albumID, "title": albumName],
             "duration": duration,
@@ -872,7 +873,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                     createdAt, discNumber, trackNumber, syncOrder, rawJson)
                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                .text(planID), .text(trackID), .text(title), .text(artistName), .text(albumName), .text(albumID),
+                .text(planID), .text(trackID), .text(resolvedTitle), .text(artistName), .text(albumName), .text(albumID),
                 SQLiteValue(artworkKey), .integer(0), .text(createdAt), .integer(0), .integer(0),
                 .integer(Int64(syncOrder)), .text(rawJSON))
             try database.execute(
